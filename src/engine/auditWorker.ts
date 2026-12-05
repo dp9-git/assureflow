@@ -3,7 +3,7 @@ import { generateSyntheticDataset } from './syntheticGenerator';
 import {
   AuditThresholds,
   DatasetScale,
-  DEFAULT_AUDIT_THRESHOLDS,
+  POLICY_AUDIT_THRESHOLDS,
   RemediationState,
 } from './types';
 
@@ -19,10 +19,13 @@ self.onmessage = (event: MessageEvent<AuditWorkerRequest>) => {
   const { requestId, scale, remediated, thresholds, customCsvText } = event.data;
   try {
     const dataset = generateSyntheticDataset(scale, remediated);
+    const isCustomCsv = Boolean(customCsvText);
     if (customCsvText) {
       dataset.transactions = parseTransactionsCsv(customCsvText);
     }
-    const report = runContinuousAudit(dataset, thresholds ?? DEFAULT_AUDIT_THRESHOLDS);
+    const report = runContinuousAudit(dataset, thresholds ?? POLICY_AUDIT_THRESHOLDS, {
+      isCustomCsv,
+    });
     self.postMessage({ requestId, ok: true, report });
   } catch (err) {
     self.postMessage({

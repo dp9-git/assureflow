@@ -18,6 +18,10 @@ export type RuleId =
 
 export type DatasetScale = 1000 | 10000 | 50000;
 
+export type ExposureCategory = 'DIRECT_FINANCIAL' | 'REGULATORY_VOLUME' | 'CONTROL_NON_FINANCIAL';
+
+export type RuleDataSource = 'UPLOADED_CSV' | 'SYNTHETIC_TXN' | 'BASELINE_FIXTURE';
+
 export interface PaymentTxn {
   txnId: string;
   timestampMs: number;
@@ -25,6 +29,7 @@ export interface PaymentTxn {
   beneficiaryId: string;
   sourceCurrency: 'USD' | 'GBP' | 'EUR' | 'SGD';
   sourceCountry: string;
+  direction?: 'INWARD' | 'OUTWARD';
   ledgerAmountInr: number;
   fxEngineAmountInr: number;
   partnerBankPayoutInr: number;
@@ -98,17 +103,57 @@ export interface AuditThresholds {
   dormantDaysThreshold: number;
 }
 
-export const DEFAULT_AUDIT_THRESHOLDS: AuditThresholds = {
+export const POLICY_AUDIT_THRESHOLDS: AuditThresholds = {
   reconToleranceInr: 1,
   fxSlippageBps: 25,
   structuringWindowMins: 15,
   dormantDaysThreshold: 180,
 };
 
+export const DEFAULT_AUDIT_THRESHOLDS: AuditThresholds = POLICY_AUDIT_THRESHOLDS;
+
 export interface AuditorDispositionEntry {
-  status: 'UNREVIEWED' | 'CONFIRMED_FINDING' | 'FALSE_POSITIVE';
+  status: 'UNREVIEWED' | 'CONFIRMED_FINDING' | 'FALSE_POSITIVE' | 'RISK_ACCEPTED';
   rationale: string;
   updatedAt: string;
+}
+
+export type DispositionStatus = 'CONFIRMED_FINDING' | 'FALSE_POSITIVE' | 'RISK_ACCEPTED';
+
+export type AuditorRole = 'IA_LEAD' | 'IA_ANALYST' | 'AUDIT_DIRECTOR';
+
+export interface DispositionAuditEvent {
+  eventId: string;
+  ruleId: RuleId;
+  recordId: string;
+  previousStatus: DispositionStatus | 'UNREVIEWED';
+  newStatus: DispositionStatus;
+  rationale: string;
+  auditorRole: AuditorRole;
+  reviewerSignOff: string;
+  timestamp: string;
+}
+
+export interface RuleNetSummary {
+  grossExceptions: number;
+  falsePositiveCount: number;
+  riskAcceptedCount: number;
+  confirmedCount: number;
+  netValidatedCount: number;
+  netExposureInr: number;
+  latestStatus: DispositionStatus | 'UNREVIEWED';
+}
+
+export interface NetAuditSummary {
+  grossExceptions: number;
+  falsePositiveExceptions: number;
+  riskAcceptedExceptions: number;
+  netValidatedFindings: number;
+  grossDirectExposureInr: number;
+  netDirectExposureInr: number;
+  grossRegulatoryVolumeInr: number;
+  netRegulatoryVolumeInr: number;
+  perRule: Record<RuleId, RuleNetSummary>;
 }
 
 export interface AuditRuleResult {
@@ -118,9 +163,14 @@ export interface AuditRuleResult {
   severity: RiskSeverity;
   citation: string;
   owner: string;
+  exposureCategory: ExposureCategory;
+  dataSource: RuleDataSource;
   exceptionCount: number;
   financialExposureInr: number;
   status: 'OPEN' | 'VERIFIED_CLOSED';
+  policyExceptionCount: number;
+  policyExposureInr: number;
+  policyStatus: 'OPEN' | 'VERIFIED_CLOSED';
   rootCauseSummary: string;
   remediationAction: string;
   samples: EvidenceSample[];
@@ -131,10 +181,17 @@ export interface ContinuousAuditReport {
   totalItgcRecordsScanned: number;
   scanDurationMs: number;
   rowsPerSecond: number;
+  isSimulationMode: boolean;
+  activeThresholds: AuditThresholds;
+  policyThresholds: AuditThresholds;
+  isCustomCsvActive: boolean;
   controlHealthScore: number;
   totalOpenFindings: number;
   highRiskOpenCount: number;
   mediumRiskOpenCount: number;
+  grossExceptionCount: number;
+  directFinancialExposureInr: number;
+  regulatoryBreachVolumeInr: number;
   totalExposureInr: number;
   escrow: EscrowSnapshot;
   ruleResults: AuditRuleResult[];

@@ -1,50 +1,72 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Code2,
   Copy,
   FileJson,
+  History,
   ShieldAlert,
   Wrench,
   X,
 } from 'lucide-react';
+import {
+  ALL_RULE_EXCEPTIONS_KEY,
+  AppendDispositionDraft,
+} from '../engine/dispositions';
 import { PRODUCTION_SQL_CATALOG } from '../engine/sqlCatalog';
 import {
-  AuditorDispositionEntry,
   AuditRuleResult,
+  AuditorRole,
+  DispositionAuditEvent,
+  DispositionStatus,
   RuleId,
+  RuleNetSummary,
 } from '../engine/types';
 
 interface ForensicPushDrawerProps {
   rule: AuditRuleResult | null;
+  ruleNet?: RuleNetSummary;
+  isSimulationMode: boolean;
   isRemediated: boolean;
-  disposition?: AuditorDispositionEntry;
+  ruleHistory: DispositionAuditEvent[];
   onClose: () => void;
   onToggleRemediation: (id: RuleId) => void;
-  onSaveDisposition: (id: RuleId, entry: AuditorDispositionEntry) => void;
+  onAppendDisposition: (
+    draft: AppendDispositionDraft
+  ) => { ok: boolean; error?: string };
 }
 
 type DrawerTab = 'OVERVIEW' | 'EVIDENCE_JSON' | 'SQL' | 'DISPOSITION';
 
 export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
   rule,
+  ruleNet,
+  isSimulationMode,
   isRemediated,
-  disposition,
+  ruleHistory,
   onClose,
   onToggleRemediation,
-  onSaveDisposition,
+  onAppendDisposition,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('OVERVIEW');
   const [copied, setCopied] = useState(false);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
-  const [draftStatus, setDraftStatus] = useState<AuditorDispositionEntry['status']>(
-    disposition?.status ?? 'CONFIRMED_FINDING'
-  );
-  const [draftRationale, setDraftRationale] = useState<string>(disposition?.rationale ?? '');
+
+  const [targetRecordId, setTargetRecordId] = useState<string>(ALL_RULE_EXCEPTIONS_KEY);
+  const [draftStatus, setDraftStatus] = useState<DispositionStatus | ''>('');
+  const [draftRole, setDraftRole] = useState<AuditorRole>('IA_LEAD');
+  const [draftReviewer, setDraftReviewer] = useState<string>('VP Internal Audit');
+  const [draftRationale, setDraftRationale] = useState<string>('');
+  const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     setShowAllEvidence(false);
+    setTargetRecordId(rule?.samples[0]?.recordId ?? ALL_RULE_EXCEPTIONS_KEY);
+    setDraftStatus('');
+    setDraftRationale('');
+    setFormError(null);
   }, [rule?.ruleId]);
 
   if (!rule) return null;
@@ -64,71 +86,148 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
   };
 
   const handleSave = () => {
-    onSaveDisposition(rule.ruleId, {
+    const res = onAppendDisposition({
+      ruleId: rule.ruleId,
+      recordId: targetRecordId,
       status: draftStatus,
-      rationale:
-        draftRationale.trim() ||
-        (draftStatus === 'FALSE_POSITIVE'
-          ? 'Reviewed exception evidence; benign operational variance.'
-          : 'Confirmed control gap; assigned to owner for remediation.'),
-      updatedAt: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
+      rationale: draftRationale,
+      auditorRole: draftRole,
+      reviewerSignOff: draftReviewer,
     });
+    if (!res.ok) {
+      setFormError(res.error ?? 'Unable to save disposition.');
+      return;
+    }
+    setFormError(null);
+    setDraftStatus('');
+    setDraftRationale('');
   };
+
+  const latestDisp = ruleNet?.latestStatus ?? 'UNREVIEWED';
+  const netExposure = ruleNet ? ruleNet.netExposureInr : rule.financialExposureInr;
+
+  const primaryBg = isSimulationMode ? 'bg-[#FFF7EB]' : 'bg-white';
+  const secondaryBg = isSimulationMode ? 'bg-[#FAECD6]' : 'bg-[#F6F7F5]';
+  const borderClr = isSimulationMode ? 'border-[#EED3B1]' : 'border-[#E2E5DF]';
+  const divideClr = isSimulationMode ? 'divide-[#EED3B1]' : 'divide-[#E2E5DF]';
+
+  const dataSourceBadge =
+    rule.dataSource === 'UPLOADED_CSV'
+      ? { label: 'Uploaded CSV', cls: 'bg-[#E8F7DC] text-[#163300] border border-[#86EFAC]' }
+      : rule.dataSource === 'BASELINE_FIXTURE'
+        ? {
+            label: 'Baseline Fixture',
+            cls: 'bg-[#EEF2F6] text-[#334155] border border-[#CBD5E1]',
+          }
+        : {
+            label: 'Synthetic Txns',
+            cls: isSimulationMode
+              ? 'bg-white/85 text-[#454745] border border-[#EED3B1]'
+              : 'bg-[#F6F7F5] text-[#454745] border border-[#E2E5DF]',
+          };
+
+  const exposureLabel =
+    rule.exposureCategory === 'DIRECT_FINANCIAL'
+      ? 'Direct Financial Deficit'
+      : rule.exposureCategory === 'REGULATORY_VOLUME'
+        ? 'Regulatory Breach Vol.'
+        : 'ITGC / Non-Financial';
 
   return (
     <aside
       aria-label="Forensic Evidence Drawer"
-      className="w-full lg:w-[430px] xl:w-[460px] shrink-0 bg-white border-l border-[#E2E5DF] flex flex-col h-full"
+      className={`w-full lg:w-[390px] xl:w-[410px] shrink-0 ${primaryBg} border-l ${borderClr} flex flex-col h-full transition-colors duration-300`}
     >
       {/* Drawer Header */}
-      <div className="px-5 py-4 border-b border-[#E2E5DF] flex items-start justify-between gap-3">
+      <div className={`px-4 py-3.5 border-b ${borderClr} flex items-start justify-between gap-2.5`}>
         <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-[#163300] text-[#9FE870]">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#163300] text-[#9FE870]">
               {rule.ruleId}
             </span>
+
+            {rule.policyStatus === 'VERIFIED_CLOSED' ? (
+              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-[#E8F7DC] text-[#163300] border border-[#86EFAC]">
+                Verified Closed
+              </span>
+            ) : (
+              <span
+                className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${
+                  rule.severity === 'HIGH'
+                    ? 'bg-[#FEE2E2] text-[#991B1B] border-[#F87171]/60'
+                    : isSimulationMode
+                      ? 'bg-white text-[#9A3412] border-[#D97706]/80'
+                      : 'bg-[#FEF3C7] text-[#92400E] border-[#F59E0B]/40'
+                }`}
+              >
+                {rule.severity} · {isSimulationMode ? 'OPEN (Policy)' : 'Open'}
+              </span>
+            )}
+
+            {latestDisp !== 'UNREVIEWED' && rule.policyStatus === 'OPEN' && (
+              <span
+                className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${
+                  isSimulationMode
+                    ? 'bg-white text-[#0E0F0C] border-[#D97706]/60'
+                    : 'bg-[#F6F7F5] border-[#D4D8D0] text-[#0E0F0C]'
+                }`}
+              >
+                {latestDisp.replace('_', ' ')}
+              </span>
+            )}
+          </div>
+
+          <h2 className="text-sm font-bold text-[#0E0F0C] mt-1.5 leading-snug">{rule.name}</h2>
+          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${dataSourceBadge.cls}`}>
+              {dataSourceBadge.label}
+            </span>
             <span
-              className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
-                rule.status === 'VERIFIED_CLOSED'
-                  ? 'bg-[#E8F7DC] text-[#163300]'
-                  : rule.severity === 'HIGH'
-                    ? 'bg-[#FEE2E2] text-[#991B1B]'
-                    : 'bg-[#FEF3C7] text-[#92400E]'
+              className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${
+                isSimulationMode
+                  ? 'bg-white/85 border-[#EED3B1] text-[#454745]'
+                  : 'bg-[#F6F7F5] border-[#E2E5DF] text-[#454745]'
               }`}
             >
-              {rule.status === 'VERIFIED_CLOSED' ? 'Verified Closed' : `${rule.severity} · Open`}
+              {exposureLabel}
             </span>
           </div>
-          <h2 className="text-sm font-bold text-[#0E0F0C] mt-1.5 leading-snug">{rule.name}</h2>
-          <div className="text-[11px] text-[#6A6C6A] mt-0.5">{rule.citation}</div>
+          <div className="text-[11px] text-[#6A6C6A] mt-1">{rule.citation}</div>
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close forensic drawer"
-          className="p-1.5 rounded-lg text-[#454745] hover:bg-[#F6F7F5]"
+          className={`p-1.5 rounded-lg text-[#454745] ${
+            isSimulationMode ? 'hover:bg-[#FAECD6]' : 'hover:bg-[#F6F7F5]'
+          } shrink-0`}
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
       {/* M3 Secondary Internal Tabs */}
-      <div className="px-5 border-b border-[#E2E5DF] flex gap-4 text-xs font-semibold">
+      <div className={`px-4 border-b ${borderClr} flex gap-3.5 text-xs font-semibold overflow-x-auto`}>
         {(
           [
             { id: 'OVERVIEW', label: 'Overview' },
             { id: 'EVIDENCE_JSON', label: `Evidence (${rule.samples.length})` },
             { id: 'SQL', label: 'Warehouse SQL' },
-            { id: 'DISPOSITION', label: 'Disposition' },
+            {
+              id: 'DISPOSITION',
+              label: ruleHistory.length > 0 ? `Disposition (${ruleHistory.length})` : 'Disposition',
+            },
           ] as const
         ).map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`py-2.5 border-b-2 transition-colors ${
+            className={`py-2.5 border-b-2 transition-colors whitespace-nowrap ${
               tab === t.id
-                ? 'border-[#163300] text-[#0E0F0C]'
+                ? isSimulationMode
+                  ? 'border-[#9A3412] text-[#0E0F0C]'
+                  : 'border-[#163300] text-[#0E0F0C]'
                 : 'border-transparent text-[#6A6C6A] hover:text-[#0E0F0C]'
             }`}
           >
@@ -138,21 +237,38 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
       </div>
 
       {/* Drawer Scroll Body */}
-      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+      <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
         {tab === 'OVERVIEW' && (
           <>
-            <div className="grid grid-cols-2 gap-3 tabular-nums">
-              <div className="p-3 rounded-lg bg-[#F6F7F5] border border-[#E2E5DF]">
-                <div className="text-[10px] font-semibold uppercase text-[#6A6C6A]">Exceptions</div>
-                <div className="text-xl font-extrabold text-[#0E0F0C] mt-0.5">
-                  {rule.exceptionCount}
+            <div className="grid grid-cols-2 gap-2.5 tabular-nums">
+              <div className={`p-3 rounded-lg ${secondaryBg} border ${borderClr}`}>
+                <div className="text-[10px] font-semibold uppercase text-[#6A6C6A]">
+                  Gross / Net Findings
                 </div>
+                <div className="text-lg font-extrabold text-[#0E0F0C] mt-0.5">
+                  {rule.exceptionCount}{' '}
+                  <span className="text-xs font-semibold text-[#163300]">
+                    → {ruleNet?.netValidatedCount ?? rule.exceptionCount} net
+                  </span>
+                </div>
+                {isSimulationMode && (
+                  <div className="text-[10px] text-[#9A3412] mt-0.5 font-semibold">
+                    Locked Policy: {rule.policyExceptionCount} hits
+                  </div>
+                )}
               </div>
-              <div className="p-3 rounded-lg bg-[#F6F7F5] border border-[#E2E5DF]">
-                <div className="text-[10px] font-semibold uppercase text-[#6A6C6A]">Exposure</div>
-                <div className="text-xl font-extrabold text-[#0E0F0C] mt-0.5">
-                  ₹{rule.financialExposureInr.toLocaleString('en-IN')}
+              <div className={`p-3 rounded-lg ${secondaryBg} border ${borderClr}`}>
+                <div className="text-[10px] font-semibold uppercase text-[#6A6C6A]">
+                  Net Exposure
                 </div>
+                <div className="text-lg font-extrabold text-[#0E0F0C] mt-0.5">
+                  ₹{netExposure.toLocaleString('en-IN')}
+                </div>
+                {netExposure !== rule.financialExposureInr && (
+                  <div className="text-[10px] text-[#6A6C6A] mt-0.5">
+                    Gross: ₹{rule.financialExposureInr.toLocaleString('en-IN')}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -168,8 +284,8 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
                   Root Cause Analysis
                 </div>
                 <p className="text-xs text-[#454745] mt-0.5 leading-relaxed">
-                  {rule.status === 'VERIFIED_CLOSED'
-                    ? 'Control verified clean across 100% of scanned population (0 exceptions).'
+                  {rule.policyStatus === 'VERIFIED_CLOSED'
+                    ? 'Control verified clean across 100% of scanned population (0 policy exceptions).'
                     : rule.rootCauseSummary}
                 </p>
               </div>
@@ -177,7 +293,7 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
                 <div className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
                   Recommended Engineering / Ops Fix
                 </div>
-                <p className="text-xs text-[#163300] bg-[#E8F7DC]/60 border border-[#C6E9AB] rounded-lg p-2.5 mt-1 leading-relaxed">
+                <p className="text-xs text-[#163300] bg-[#E8F7DC]/80 border border-[#86EFAC] rounded-lg p-2.5 mt-1 leading-relaxed">
                   {rule.remediationAction}
                 </p>
               </div>
@@ -188,8 +304,8 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
                     {showAllEvidence
-                      ? `All Flagged Evidence Rows (${visibleSamples.length})`
-                      : `Top Flagged Evidence Rows (${visibleSamples.length} of ${rule.exceptionCount})`}
+                      ? `All Flagged Rows (${visibleSamples.length})`
+                      : `Top Flagged Rows (${visibleSamples.length} of ${rule.exceptionCount})`}
                   </div>
                   {rule.samples.length > 5 && (
                     <button
@@ -197,30 +313,36 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
                       onClick={() => setShowAllEvidence((v) => !v)}
                       className="text-[11px] font-semibold text-[#163300] hover:underline"
                     >
-                      {showAllEvidence
-                        ? 'Show top 5'
-                        : `Show all ${rule.samples.length}${
-                            rule.exceptionCount > rule.samples.length ? ` of ${rule.exceptionCount}` : ''
-                          }`}
+                      {showAllEvidence ? 'Show top 5' : `Show all ${rule.samples.length}`}
                     </button>
                   )}
                 </div>
-                <div className="divide-y divide-[#E2E5DF] border border-[#E2E5DF] rounded-lg max-h-72 overflow-y-auto">
+                <div
+                  className={`${divideClr} divide-y border ${borderClr} rounded-lg max-h-64 overflow-y-auto`}
+                >
                   {visibleSamples.map((s) => (
                     <div key={s.recordId} className="p-2.5 flex justify-between gap-2">
                       <div className="min-w-0">
                         <div className="font-mono font-bold text-[#0E0F0C]">{s.recordId}</div>
                         <div className="text-[11px] text-[#454745] mt-0.5">{s.summary}</div>
                       </div>
-                      {s.exposureInr > 0 && (
+                      {s.exposureInr > 0 ? (
                         <span className="font-mono font-semibold text-[#991B1B] shrink-0">
                           ₹{s.exposureInr.toLocaleString('en-IN')}
                         </span>
+                      ) : (
+                        rule.ruleId === 'PAY-01' && (
+                          <span className="text-[10px] font-semibold text-[#475569] shrink-0">
+                            Root Cause
+                          </span>
+                        )
                       )}
                     </div>
                   ))}
                 </div>
-                <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-[#F6F7F5] border border-[#E2E5DF] flex items-center justify-between text-[11px] tabular-nums">
+                <div
+                  className={`mt-1.5 px-2.5 py-1.5 rounded-lg ${secondaryBg} border ${borderClr} flex items-center justify-between text-[11px] tabular-nums`}
+                >
                   <span className="text-[#454745]">
                     Listed: <strong>{visibleSamples.length}</strong> / {rule.exceptionCount} · Sum:{' '}
                     <strong className="font-mono">₹{listedExposureSum.toLocaleString('en-IN')}</strong>
@@ -254,13 +376,15 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
               )}
             </div>
             {rule.samples.length === 0 ? (
-              <div className="p-4 rounded-lg bg-[#E8F7DC]/60 text-[#163300] font-medium">
-                0 exceptions — no raw failure payloads to inspect.
+              <div className="p-4 rounded-lg bg-[#E8F7DC]/75 text-[#163300] font-medium border border-[#86EFAC]">
+                0 exceptions under active threshold.
               </div>
             ) : (
               visibleSamples.map((s) => (
-                <div key={s.recordId} className="border border-[#E2E5DF] rounded-lg overflow-hidden">
-                  <div className="px-3 py-1.5 bg-[#F6F7F5] border-b border-[#E2E5DF] font-mono text-[11px] font-bold flex justify-between">
+                <div key={s.recordId} className={`border ${borderClr} rounded-lg overflow-hidden`}>
+                  <div
+                    className={`px-3 py-1.5 ${secondaryBg} border-b ${borderClr} font-mono text-[11px] font-bold flex justify-between`}
+                  >
                     <span>{s.recordId}</span>
                     {s.exposureInr > 0 && (
                       <span className="text-[#991B1B]">₹{s.exposureInr.toLocaleString('en-IN')}</span>
@@ -268,7 +392,11 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
                   </div>
                   <pre className="p-3 bg-[#0E0F0C] text-[#9FE870] font-mono text-[11px] overflow-x-auto leading-relaxed">
                     {JSON.stringify(
-                      s.rawPayload ?? { recordId: s.recordId, summary: s.summary, exposureInr: s.exposureInr },
+                      s.rawPayload ?? {
+                        recordId: s.recordId,
+                        summary: s.summary,
+                        exposureInr: s.exposureInr,
+                      },
                       null,
                       2
                     )}
@@ -303,71 +431,175 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
         {tab === 'DISPOSITION' && (
           <div className="space-y-3">
             <p className="text-[11px] text-[#454745] leading-relaxed">
-              Record independent 3rd-Line auditor judgment. Dispositions are stamped onto the
-              Control Matrix for Audit Committee traceability.
+              Log an immutable, exception-level 3rd-Line disposition. Validated{' '}
+              <strong>False Positives</strong> deduct from Net Validated Findings and Net Exposure;
+              all prior events remain in the append-only audit trail.
             </p>
-            <div className="grid grid-cols-2 gap-2">
-              {(
-                [
-                  { id: 'CONFIRMED_FINDING', label: 'Confirm Finding' },
-                  { id: 'FALSE_POSITIVE', label: 'Mark False Positive' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setDraftStatus(opt.id)}
-                  className={`py-2 px-3 rounded-lg text-xs font-semibold border transition-colors ${
-                    draftStatus === opt.id
-                      ? 'bg-[#163300] text-[#9FE870] border-[#163300]'
-                      : 'bg-[#F6F7F5] text-[#0E0F0C] border-[#E2E5DF]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+
+            {/* Target Exception Record */}
             <label className="block">
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
-                Auditor Justification / Evidence Note
+                Target Exception Record
+              </span>
+              <select
+                aria-label="Target Exception Record"
+                value={targetRecordId}
+                onChange={(e) => setTargetRecordId(e.target.value)}
+                className={`mt-1 w-full px-2.5 py-1.5 rounded-lg border ${borderClr} ${secondaryBg} text-xs font-mono focus:outline-none focus:border-[#163300]`}
+              >
+                {rule.samples.map((s) => (
+                  <option key={s.recordId} value={s.recordId}>
+                    {s.recordId}
+                    {s.exposureInr > 0 ? ` (₹${s.exposureInr.toLocaleString('en-IN')})` : ''}
+                  </option>
+                ))}
+                <option value={ALL_RULE_EXCEPTIONS_KEY}>
+                  ALL_RULE_EXCEPTIONS ({rule.exceptionCount} total)
+                </option>
+              </select>
+            </label>
+
+            {/* Required Status Selection (no pre-selection) */}
+            <div>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
+                Disposition Status *
+              </span>
+              <div className="grid grid-cols-3 gap-1.5 mt-1">
+                {(
+                  [
+                    { id: 'CONFIRMED_FINDING', label: 'Confirmed' },
+                    { id: 'FALSE_POSITIVE', label: 'False Positive' },
+                    { id: 'RISK_ACCEPTED', label: 'Risk Accepted' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setDraftStatus(opt.id);
+                      setFormError(null);
+                    }}
+                    className={`py-2 px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      draftStatus === opt.id
+                        ? 'bg-[#163300] text-[#9FE870] border-[#163300]'
+                        : `${secondaryBg} text-[#0E0F0C] ${borderClr} hover:opacity-85`
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
+                  Auditor Role
+                </span>
+                <select
+                  aria-label="Auditor Role"
+                  value={draftRole}
+                  onChange={(e) => setDraftRole(e.target.value as AuditorRole)}
+                  className={`mt-1 w-full px-2 py-1.5 rounded-lg border ${borderClr} ${secondaryBg} text-xs`}
+                >
+                  <option value="IA_LEAD">IA_LEAD</option>
+                  <option value="IA_ANALYST">IA_ANALYST</option>
+                  <option value="AUDIT_DIRECTOR">AUDIT_DIRECTOR</option>
+                </select>
+              </label>
+              <label className="block">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
+                  Reviewer Sign-Off *
+                </span>
+                <input
+                  type="text"
+                  aria-label="Reviewer Sign-Off"
+                  value={draftReviewer}
+                  onChange={(e) => setDraftReviewer(e.target.value)}
+                  className={`mt-1 w-full px-2.5 py-1.5 rounded-lg border ${borderClr} ${secondaryBg} text-xs focus:outline-none focus:border-[#163300]`}
+                />
+              </label>
+            </div>
+
+            <label className="block">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
+                Auditor Rationale * (Required)
               </span>
               <textarea
                 rows={3}
+                aria-label="Auditor Rationale"
                 value={draftRationale}
-                onChange={(e) => setDraftRationale(e.target.value)}
-                placeholder="e.g., Confirmed against HDFC MT940 statement; Engineering ticket ENG-9102 opened."
-                className="mt-1 w-full p-2.5 rounded-lg border border-[#E2E5DF] bg-[#F6F7F5] text-xs focus:outline-none focus:border-[#163300]"
+                onChange={(e) => {
+                  setDraftRationale(e.target.value);
+                  setFormError(null);
+                }}
+                placeholder="Required: cite bank statement UTR, Jira ticket, or MLRO approval."
+                className={`mt-1 w-full p-2.5 rounded-lg border ${borderClr} ${secondaryBg} text-xs focus:outline-none focus:border-[#163300]`}
               />
             </label>
+
+            {formError && (
+              <div
+                role="alert"
+                className="p-2.5 rounded-lg bg-[#FEE2E2] border border-[#F87171]/70 text-[#991B1B] text-[11px] font-medium flex items-start gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleSave}
               className="w-full py-2 rounded-lg bg-[#9FE870] text-[#163300] font-bold text-xs hover:bg-[#8CE05A]"
             >
-              Save Auditor Disposition
+              Append Disposition to Audit Trail
             </button>
-            {disposition && (
-              <div className="p-3 rounded-lg bg-[#F6F7F5] border border-[#E2E5DF] text-[11px]">
-                <div className="font-bold text-[#0E0F0C]">
-                  Logged: {disposition.status.replace('_', ' ')} ({disposition.updatedAt})
-                </div>
-                <div className="text-[#454745] mt-0.5">{disposition.rationale}</div>
+
+            {/* Immutable Append-Only Log */}
+            <div className={`pt-2 border-t ${borderClr} space-y-2`}>
+              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-[#6A6C6A]">
+                <History className="w-3 h-3" /> Append-Only Disposition Trail ({ruleHistory.length})
               </div>
-            )}
+              {ruleHistory.length === 0 ? (
+                <div className="text-[11px] text-[#6A6C6A]">No dispositions logged yet for {rule.ruleId}.</div>
+              ) : (
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {[...ruleHistory].reverse().map((ev) => (
+                    <div
+                      key={ev.eventId}
+                      className={`p-2.5 rounded-lg ${secondaryBg} border ${borderClr} text-[11px] space-y-0.5`}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono font-bold text-[#0E0F0C]">
+                        <span>
+                          {ev.recordId}: {ev.previousStatus} → {ev.newStatus}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-[#6A6C6A]">
+                        {ev.timestamp} · {ev.auditorRole} · Sign-off: {ev.reviewerSignOff}
+                      </div>
+                      <div className="text-[#454745] pt-0.5">{ev.rationale}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
 
       {/* Sticky Drawer Footer Action Bar */}
-      <div className="px-5 py-3.5 border-t border-[#E2E5DF] bg-[#F6F7F5] flex items-center justify-between gap-3">
+      <div
+        className={`px-4 py-3 border-t ${borderClr} ${secondaryBg} flex items-center justify-between gap-3`}
+      >
         <span className="text-[11px] text-[#6A6C6A]">
-          {rule.status === 'VERIFIED_CLOSED' ? (
+          {rule.policyStatus === 'VERIFIED_CLOSED' ? (
             <span className="inline-flex items-center gap-1 text-[#163300] font-semibold">
-              <CheckCircle2 className="w-3.5 h-3.5" /> Re-Test Passed
+              <CheckCircle2 className="w-3.5 h-3.5" /> Policy Verified Closed
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 text-[#991B1B] font-semibold">
-              <ShieldAlert className="w-3.5 h-3.5" /> {rule.exceptionCount} Active Exceptions
+              <ShieldAlert className="w-3.5 h-3.5" /> {rule.policyExceptionCount} Policy Exceptions
             </span>
           )}
         </span>
@@ -375,9 +607,11 @@ export const ForensicPushDrawer: React.FC<ForensicPushDrawerProps> = ({
         <button
           type="button"
           onClick={() => onToggleRemediation(rule.ruleId)}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors ${
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
             isRemediated
-              ? 'bg-white border border-[#E2E5DF] text-[#0E0F0C] hover:bg-[#EDEFE9]'
+              ? isSimulationMode
+                ? 'bg-[#FFF7EB] border border-[#EED3B1] text-[#0E0F0C] hover:bg-[#FAECD6]'
+                : 'bg-white border border-[#E2E5DF] text-[#0E0F0C] hover:bg-[#EDEFE9]'
               : 'bg-[#9FE870] text-[#163300] hover:bg-[#8CE05A]'
           }`}
         >

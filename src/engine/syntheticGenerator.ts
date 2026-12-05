@@ -9,7 +9,7 @@ import {
   RemediationState,
 } from './types';
 
-const VALID_PURPOSES = ['P0802', 'P0803', 'P1004', 'P1007', 'P1014', 'P0102'];
+const VALID_PURPOSES = ['P0802', 'P0803', 'P0807', 'P1004', 'P1006', 'P1007', 'P1014', 'P0102'];
 const CURRENCIES: Array<{ code: PaymentTxn['sourceCurrency']; rate: number; country: string }> = [
   { code: 'USD', rate: 84.5, country: 'US' },
   { code: 'GBP', rate: 107.2, country: 'GB' },
@@ -56,6 +56,7 @@ export function generateSyntheticDataset(
       beneficiaryId: `BEN-${5000 + (i % 600)}`,
       sourceCurrency: cur.code,
       sourceCountry: cur.country,
+      direction: 'INWARD',
       ledgerAmountInr: cleanAmount,
       fxEngineAmountInr: cleanAmount,
       partnerBankPayoutInr: cleanAmount,
@@ -97,12 +98,18 @@ export function generateSyntheticDataset(
     }
   }
 
-  // PAY-04: Missing / Invalid FEMA Purpose Codes
+  // PAY-04: Missing / Invalid / Direction-Mismatched FEMA Purpose Codes
   if (!remediated['PAY-04']) {
     for (let k = 0; k < 5 * factor; k += 1) {
       const idx = 40 + k * 29;
       if (transactions[idx]) {
-        transactions[idx].purposeCode = k % 2 === 0 ? '' : 'INVALID_99';
+        if (k % 3 === 0) {
+          transactions[idx].purposeCode = '';
+        } else if (k % 3 === 1) {
+          transactions[idx].purposeCode = 'S0802'; // Outward IDPMS code used wrongly on INWARD export
+        } else {
+          transactions[idx].purposeCode = 'INVALID_99';
+        }
       }
     }
   }

@@ -1,55 +1,99 @@
+import { validateRbiPurposeCode } from './rbiPurposeCodes';
 import {
   AuditDataset,
   AuditRuleResult,
   AuditThresholds,
   ContinuousAuditReport,
-  DEFAULT_AUDIT_THRESHOLDS,
+  DispositionAuditEvent,
   EvidenceSample,
+  NetAuditSummary,
   PaymentTxn,
+  POLICY_AUDIT_THRESHOLDS,
+  RuleDataSource,
 } from './types';
 
-const VALID_RBI_PURPOSE_CODES = new Set(['P0802', 'P0803', 'P1004', 'P1007', 'P1014', 'P0102']);
 const PA_CB_CAP_INR = 2_500_000;
 const MAX_EVIDENCE_SAMPLES = 500;
 
+export interface RunAuditOptions {
+  isCustomCsv?: boolean;
+}
+
 /**
- * Pure 12-rule deterministic Continuous Audit scanner (6 Payments/RBI + 2 AML/PMLA + 4 ITGC/Cyber).
- * Supports live threshold sensitivity tuning (recon tolerance, FX bps, structuring window, dormant days).
+ * Determine whether any tuner slider deviates from the locked Policy Thresholds.
  */
-export function runContinuousAudit(
+export function isThresholdSimulationActive(thresholds: AuditThresholds): boolean {
+  return (
+    thresholds.reconToleranceInr !== POLICY_AUDIT_THRESHOLDS.reconToleranceInr ||
+    thresholds.fxSlippageBps !== POLICY_AUDIT_THRESHOLDS.fxSlippageBps ||
+    thresholds.structuringWindowMins !== POLICY_AUDIT_THRESHOLDS.structuringWindowMins ||
+    thresholds.dormantDaysThreshold !== POLICY_AUDIT_THRESHOLDS.dormantDaysThreshold
+  );
+}
+
+interface RawRuleEvaluation {
+  ruleResults: Omit<
+    AuditRuleResult,
+    'policyExceptionCount' | 'policyExposureInr' | 'policyStatus'
+  >[];
+}
+
+function evaluateRulesPass(
   dataset: AuditDataset,
-  thresholds: AuditThresholds = DEFAULT_AUDIT_THRESHOLDS
-): ContinuousAuditReport {
-  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  thresholds: AuditThresholds,
+  isCustomCsv: boolean
+): RawRuleEvaluation {
   const { transactions, escrow, changes, accessLogs, residencyLogs } = dataset;
   const structuringWindowMs = Math.max(1, thresholds.structuringWindowMins) * 60 * 1000;
+  const txnDataSource: RuleDataSource = isCustomCsv ? 'UPLOADED_CSV' : 'SYNTHETIC_TXN';
 
-  // --- PAY-01: ECA / Escrow Safeguarding ---
+  // --- PAY-01: ECA / Escrow Safeguarding (Direct Financial Deficit, Zero Double-Counting) ---
+  // Net shortfall = Unsettled Merchant Liability - ECA Bank Balance (plus prohibited interest if any).
+  // Premature fee sweep is a root cause explaining WHY ECA cash fell short — never added on top of escrowDeficit.
   const escrowDeficit = Math.max(0, escrow.unsettledMerchantLiabilityInr - escrow.ecaBankBalanceInr);
+  const pay01DirectDeficitInr = escrowDeficit + escrow.interestCreditedInr;
   const pay01Samples: EvidenceSample[] = [];
   if (escrowDeficit > 0) {
     pay01Samples.push({
       recordId: `ECA-${escrow.date}`,
-      summary: `ECA Balance ₹${escrow.ecaBankBalanceInr.toLocaleString('en-IN')} < Unsettled Liability ₹${escrow.unsettledMerchantLiabilityInr.toLocaleString('en-IN')}`,
+      summary: `Net ECA Deficit: Balance ₹${escrow.ecaBankBalanceInr.toLocaleString('en-IN')} < Unsettled Liability ₹${escrow.unsettledMerchantLiabilityInr.toLocaleString('en-IN')}`,
       exposureInr: escrowDeficit,
+      rawPayload: {
+        date: escrow.date,
+        adBankName: escrow.adBankName,
+        ecaBankBalanceInr: escrow.ecaBankBalanceInr,
+        unsettledMerchantLiabilityInr: escrow.unsettledMerchantLiabilityInr,
+        netSafeguardingDeficitInr: escrowDeficit,
+        prematureFeeSweepRootCauseInr: escrow.prematureFeeSweepInr,
+      },
     });
   }
   if (escrow.prematureFeeSweepInr > 0) {
     pay01Samples.push({
       recordId: `SWEEP-${escrow.date}`,
-      summary: `Premature fee sweep of ₹${escrow.prematureFeeSweepInr.toLocaleString('en-IN')} prior to merchant settlement`,
-      exposureInr: escrow.prematureFeeSweepInr,
+      summary: `Co-mingling Root Cause (included in net ECA deficit — not double-counted): Premature fee sweep ₹${escrow.prematureFeeSweepInr.toLocaleString('en-IN')}`,
+      exposureInr: 0,
+      rawPayload: {
+        date: escrow.date,
+        prematureFeeSweepInr: escrow.prematureFeeSweepInr,
+        includedInNetDeficit: true,
+        note: 'Root cause of ECA cash shortfall; excluded from additive sum to prevent double-counting.',
+      },
     });
   }
   if (escrow.interestCreditedInr > 0) {
     pay01Samples.push({
       recordId: `INT-${escrow.date}`,
-      summary: `Interest ₹${escrow.interestCreditedInr.toLocaleString('en-IN')} credited to PA-CB ECA (prohibited by RBI)`,
+      summary: `Prohibited Interest ₹${escrow.interestCreditedInr.toLocaleString('en-IN')} credited to PA-CB ECA`,
       exposureInr: escrow.interestCreditedInr,
+      rawPayload: {
+        date: escrow.date,
+        interestCreditedInr: escrow.interestCreditedInr,
+      },
     });
   }
 
-  // --- Single-pass scan over all transactions for PAY-02, PAY-03, PAY-04, PAY-06, AML-01, AML-02 ---
+  // --- Single-pass scan over all transactions ---
   let pay02Count = 0;
   let pay02Exp = 0;
   const pay02Samples: EvidenceSample[] = [];
@@ -74,11 +118,11 @@ export function runContinuousAudit(
   let aml02Exp = 0;
   const aml02Samples: EvidenceSample[] = [];
 
-  // Pair grouping for PAY-05 structuring velocity
   const pairBuckets = new Map<string, PaymentTxn[]>();
 
   for (let i = 0; i < transactions.length; i += 1) {
     const tx = transactions[i];
+    const direction = tx.direction ?? 'INWARD';
 
     // PAY-02: 3-Way Rail Recon Break (> reconToleranceInr)
     const break1 = Math.abs(tx.ledgerAmountInr - tx.fxEngineAmountInr);
@@ -123,19 +167,22 @@ export function runContinuousAudit(
       }
     }
 
-    // PAY-04: FEMA Purpose Code
-    if (!VALID_RBI_PURPOSE_CODES.has(tx.purposeCode)) {
+    // PAY-04: RBI FETERS / EDPMS (P-code) / IDPMS (S-code) Purpose Code validation
+    const purposeCheck = validateRbiPurposeCode(tx.purposeCode, direction);
+    if (!purposeCheck.valid) {
       pay04Count += 1;
       pay04Exp += tx.ledgerAmountInr;
       if (pay04Samples.length < MAX_EVIDENCE_SAMPLES) {
         pay04Samples.push({
           recordId: tx.txnId,
-          summary: `Missing/Invalid RBI Purpose Code ("${tx.purposeCode || 'BLANK'}") on ${tx.sourceCurrency}→INR export`,
+          summary: `${purposeCheck.reason} on ${tx.sourceCurrency} (${direction})`,
           exposureInr: tx.ledgerAmountInr,
           rawPayload: {
             txnId: tx.txnId,
+            direction,
             sourceCurrency: tx.sourceCurrency,
             purposeCode: tx.purposeCode || null,
+            validationError: purposeCheck.reason,
             ledgerAmountInr: tx.ledgerAmountInr,
           },
         });
@@ -261,29 +308,26 @@ export function runContinuousAudit(
     }
   }
 
-  // --- ITGC-01: CI/CD SoD ---
+  // --- ITGC-01..04 ---
   const itgc01Hits = changes.filter(
     (c) => c.commitAuthor.toLowerCase() === c.prodDeployApprover.toLowerCase()
   );
-  // --- ITGC-02: Unapproved / Backdated Prod Change ---
   const itgc02Hits = changes.filter(
     (c) => !c.changeTicketId || c.changeTicketId.trim() === '' || c.commitTimestampMs > c.approvalTimestampMs
   );
-  // --- ITGC-03: Dormant Privileged or Finance Ops Prod DB Write ---
   const itgc03Hits = accessLogs.filter(
     (a) =>
       a.status === 'ACTIVE' &&
       ((a.hasProdDbWrite && a.daysInactive > 90) ||
         (a.department === 'Finance Ops' && a.hasProdDbWrite))
   );
-  // --- ITGC-04: Data Localisation & 6-Hr Cyber Incident SLA ---
   const itgc04Hits = residencyLogs.filter(
     (r) =>
       (!r.primaryRegion.startsWith('ap-south-') && !r.indiaMirrorActive) ||
       r.openHighIncidentHoursUnreported > 6
   );
 
-  const ruleResults: AuditRuleResult[] = [
+  const ruleResults: RawRuleEvaluation['ruleResults'] = [
     {
       ruleId: 'PAY-01',
       pillar: 'PAYMENTS_RBI',
@@ -291,25 +335,29 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'RBI PA Master Directions (Sep 15, 2025)',
       owner: 'Treasury & Safeguarding Ops',
+      exposureCategory: 'DIRECT_FINANCIAL',
+      dataSource: 'BASELINE_FIXTURE',
       exceptionCount: pay01Samples.length,
-      financialExposureInr: escrowDeficit + escrow.prematureFeeSweepInr,
+      financialExposureInr: pay01DirectDeficitInr,
       status: pay01Samples.length === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
       rootCauseSummary:
-        'Unsettled merchant payout liability exceeds ring-fenced AD-I ECA balance due to premature fee sweep.',
+        'Unsettled merchant payout liability exceeds ring-fenced AD-I ECA balance; premature fee sweep is the co-mingling root cause.',
       remediationAction: 'Block fee sweep until NEFT/IMPS UTR settlement confirmation and top up ECA.',
       samples: pay01Samples,
     },
     {
       ruleId: 'PAY-02',
       pillar: 'PAYMENTS_RBI',
-      name: '3-Way Rail Recon Break (Ledger ↔ FX ↔ Bank)',
+      name: `3-Way Rail Recon Break (> ₹${thresholds.reconToleranceInr.toLocaleString('en-IN')} tol.)`,
       severity: 'HIGH',
       citation: 'RBI PA Recon & Internal Financial Controls',
       owner: 'Payments Recon Engineering',
+      exposureCategory: 'DIRECT_FINANCIAL',
+      dataSource: txnDataSource,
       exceptionCount: pay02Count,
       financialExposureInr: pay02Exp,
       status: pay02Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: 'Partner bank payout diverged from global ledger beyond ₹1 tolerance.',
+      rootCauseSummary: `Partner bank payout diverged from global ledger beyond ₹${thresholds.reconToleranceInr.toLocaleString('en-IN')} tolerance.`,
       remediationAction: 'Enforce idempotent payout hash check before NEFT/IMPS dispatch.',
       samples: pay02Samples,
     },
@@ -320,6 +368,8 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'RBI PA-CB Directions (Sep 15, 2025)',
       owner: 'Cross-Border Rail Engineering',
+      exposureCategory: 'REGULATORY_VOLUME',
+      dataSource: txnDataSource,
       exceptionCount: pay03Count,
       financialExposureInr: pay03Exp,
       status: pay03Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -330,42 +380,48 @@ export function runContinuousAudit(
     {
       ruleId: 'PAY-04',
       pillar: 'PAYMENTS_RBI',
-      name: 'FEMA / EDPMS Invalid RBI Purpose Code',
+      name: 'FEMA / FETERS EDPMS-IDPMS Purpose Code Breach',
       severity: 'MEDIUM',
-      citation: 'FEMA 1999 / RBI EDPMS Reporting',
+      citation: 'FEMA 1999 / RBI FETERS Master List',
       owner: 'India Regulatory Compliance',
+      exposureCategory: 'REGULATORY_VOLUME',
+      dataSource: txnDataSource,
       exceptionCount: pay04Count,
       financialExposureInr: pay04Exp,
       status: pay04Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: 'Inward export transfers processed with blank or unmapped RBI Purpose Codes.',
-      remediationAction: 'Enforce strict schema enum validation against RBI Purpose Code master.',
+      rootCauseSummary: 'Remittances processed with blank, unmapped, or Inward P-code / Outward S-code mismatched FETERS codes.',
+      remediationAction: 'Enforce strict Inward (P-code/EDPMS) vs Outward (S-code/IDPMS) RBI FETERS enum guard.',
       samples: pay04Samples,
     },
     {
       ruleId: 'PAY-05',
       pillar: 'PAYMENTS_RBI',
-      name: 'Structuring / Split-Payment Velocity (>₹25L / 15m)',
+      name: `Structuring / Split-Payment Velocity (>₹25L / ${thresholds.structuringWindowMins}m)`,
       severity: 'HIGH',
       citation: 'PMLA 2002 / RBI PA-CB Anti-Structuring',
       owner: 'FinCrime & Velocity Controls',
+      exposureCategory: 'REGULATORY_VOLUME',
+      dataSource: txnDataSource,
       exceptionCount: pay05Count,
       financialExposureInr: pay05Exp,
       status: pay05Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: 'Sender-beneficiary pairs split > ₹25L into 3 consecutive transfers within 15 mins.',
+      rootCauseSummary: `Sender-beneficiary pairs split > ₹25L into 3+ transfers within ${thresholds.structuringWindowMins} mins.`,
       remediationAction: 'Deploy rolling 15-min cumulative corridor velocity circuit breaker.',
       samples: pay05Samples,
     },
     {
       ruleId: 'PAY-06',
       pillar: 'PAYMENTS_RBI',
-      name: 'FX Slippage / Silent Rate Drift (> 25 bps)',
+      name: `FX Slippage / Silent Rate Drift (> ${thresholds.fxSlippageBps} bps)`,
       severity: 'MEDIUM',
       citation: 'Pricing Integrity & Treasury Policy',
       owner: 'FX Pricing Platform Team',
+      exposureCategory: 'DIRECT_FINANCIAL',
+      dataSource: txnDataSource,
       exceptionCount: pay06Count,
       financialExposureInr: pay06Exp,
       status: pay06Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: 'Applied customer FX rates drifted > 25 bps off mid-market benchmark.',
+      rootCauseSummary: `Applied customer FX rates drifted > ${thresholds.fxSlippageBps} bps off mid-market benchmark.`,
       remediationAction: 'Add automated FX quote staleness guard (< 30s TTL) & bps circuit breaker.',
       samples: pay06Samples,
     },
@@ -376,6 +432,8 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'PMLA 2002 / RBI KYC Master Directions',
       owner: 'AML & Sanctions Operations',
+      exposureCategory: 'REGULATORY_VOLUME',
+      dataSource: txnDataSource,
       exceptionCount: aml01Count,
       financialExposureInr: aml01Exp,
       status: aml01Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -386,14 +444,16 @@ export function runContinuousAudit(
     {
       ruleId: 'AML-02',
       pillar: 'AML_PMLA',
-      name: 'Dormant Account High-Value Round-Wire Burst',
+      name: `Dormant Account (>${thresholds.dormantDaysThreshold}d) Round-Wire Burst`,
       severity: 'MEDIUM',
       citation: 'PMLA 2002 / FIU-IND STR Typologies',
       owner: 'FIU-IND Surveillance Team',
+      exposureCategory: 'REGULATORY_VOLUME',
+      dataSource: txnDataSource,
       exceptionCount: aml02Count,
       financialExposureInr: aml02Exp,
       status: aml02Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: 'Accounts dormant > 180d received sudden exact round-figure wires >= ₹10L.',
+      rootCauseSummary: `Accounts dormant > ${thresholds.dormantDaysThreshold}d received sudden exact round-figure wires >= ₹10L.`,
       remediationAction: 'Auto-route dormant account high-value round wires to FIU-IND STR review queue.',
       samples: aml02Samples,
     },
@@ -404,6 +464,8 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'RBI DPSS/2026-27/475 (Nov 5, 2026)',
       owner: 'Platform Security / DevSecOps',
+      exposureCategory: 'CONTROL_NON_FINANCIAL',
+      dataSource: 'BASELINE_FIXTURE',
       exceptionCount: itgc01Hits.length,
       financialExposureInr: 0,
       status: itgc01Hits.length === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -422,6 +484,8 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'RBI Non-Bank PSO Change Controls',
       owner: 'Release Engineering',
+      exposureCategory: 'CONTROL_NON_FINANCIAL',
+      dataSource: 'BASELINE_FIXTURE',
       exceptionCount: itgc02Hits.length,
       financialExposureInr: 0,
       status: itgc02Hits.length === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -440,6 +504,8 @@ export function runContinuousAudit(
       severity: 'MEDIUM',
       citation: 'RBI DPSS/2026-27/475 IAM Least Privilege',
       owner: 'IAM & Database Security',
+      exposureCategory: 'CONTROL_NON_FINANCIAL',
+      dataSource: 'BASELINE_FIXTURE',
       exceptionCount: itgc03Hits.length,
       financialExposureInr: 0,
       status: itgc03Hits.length === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -458,6 +524,8 @@ export function runContinuousAudit(
       severity: 'HIGH',
       citation: 'RBI/2017-18/153 & DPSS/2026-27/475',
       owner: 'Cloud Infra & CISO Office',
+      exposureCategory: 'CONTROL_NON_FINANCIAL',
+      dataSource: 'BASELINE_FIXTURE',
       exceptionCount: itgc04Hits.length,
       financialExposureInr: 0,
       status: itgc04Hits.length === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
@@ -471,46 +539,102 @@ export function runContinuousAudit(
     },
   ];
 
+  return { ruleResults };
+}
+
+/**
+ * Pure 12-rule deterministic Continuous Audit scanner (6 Payments/RBI + 2 AML/PMLA + 4 ITGC/Cyber).
+ * Protects Audit Independence: policyStatus & Board Control Health always stay anchored to locked
+ * POLICY_AUDIT_THRESHOLDS even when the What-If Sensitivity Simulation sliders move.
+ */
+export function runContinuousAudit(
+  dataset: AuditDataset,
+  thresholds: AuditThresholds = POLICY_AUDIT_THRESHOLDS,
+  options: RunAuditOptions = {}
+): ContinuousAuditReport {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const isCustomCsv = Boolean(options.isCustomCsv);
+  const isSimulationMode = isThresholdSimulationActive(thresholds);
+
+  const simEval = evaluateRulesPass(dataset, thresholds, isCustomCsv);
+  const policyEval = isSimulationMode
+    ? evaluateRulesPass(dataset, POLICY_AUDIT_THRESHOLDS, isCustomCsv)
+    : simEval;
+
+  const ruleResults: AuditRuleResult[] = simEval.ruleResults.map((simRule, idx) => {
+    const policyRule = policyEval.ruleResults[idx];
+    const policyStatus: 'OPEN' | 'VERIFIED_CLOSED' =
+      policyRule.exceptionCount === 0 ? 'VERIFIED_CLOSED' : 'OPEN';
+    // Audit Independence guard: Simulation mode can never turn an OPEN policy finding green CLOSED
+    const effectiveStatus: 'OPEN' | 'VERIFIED_CLOSED' =
+      policyStatus === 'OPEN' ? 'OPEN' : simRule.status;
+
+    return {
+      ...simRule,
+      status: effectiveStatus,
+      policyExceptionCount: policyRule.exceptionCount,
+      policyExposureInr: policyRule.financialExposureInr,
+      policyStatus,
+    };
+  });
+
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const scanDurationMs = Math.max(1, Math.round((t1 - t0) * 10) / 10);
-  const totalItgcRecordsScanned = changes.length + accessLogs.length + residencyLogs.length;
-  const rowsPerSecond = Math.round(((transactions.length + totalItgcRecordsScanned) / scanDurationMs) * 1000);
+  const totalItgcRecordsScanned =
+    dataset.changes.length + dataset.accessLogs.length + dataset.residencyLogs.length;
+  const rowsPerSecond = Math.round(
+    ((dataset.transactions.length + totalItgcRecordsScanned) / scanDurationMs) * 1000
+  );
 
-  const openRules = ruleResults.filter((r) => r.status === 'OPEN');
-  const highRiskOpenCount = openRules.filter((r) => r.severity === 'HIGH').length;
-  const mediumRiskOpenCount = openRules.filter((r) => r.severity === 'MEDIUM').length;
-  const controlHealthScore = Math.round(((ruleResults.length - openRules.length) / ruleResults.length) * 100);
-  const totalExposureInr = ruleResults.reduce((acc, r) => acc + r.financialExposureInr, 0);
+  // Board Health KPIs stay strictly anchored to policyStatus
+  const policyOpenRules = ruleResults.filter((r) => r.policyStatus === 'OPEN');
+  const highRiskOpenCount = policyOpenRules.filter((r) => r.severity === 'HIGH').length;
+  const mediumRiskOpenCount = policyOpenRules.filter((r) => r.severity === 'MEDIUM').length;
+  const controlHealthScore = Math.round(
+    ((ruleResults.length - policyOpenRules.length) / ruleResults.length) * 100
+  );
+
+  const grossExceptionCount = ruleResults.reduce((acc, r) => acc + r.exceptionCount, 0);
+  const directFinancialExposureInr = ruleResults
+    .filter((r) => r.exposureCategory === 'DIRECT_FINANCIAL')
+    .reduce((acc, r) => acc + r.financialExposureInr, 0);
+  const regulatoryBreachVolumeInr = ruleResults
+    .filter((r) => r.exposureCategory === 'REGULATORY_VOLUME')
+    .reduce((acc, r) => acc + r.financialExposureInr, 0);
+  const totalExposureInr = directFinancialExposureInr + regulatoryBreachVolumeInr;
 
   return {
-    totalTransactionsScanned: transactions.length,
+    totalTransactionsScanned: dataset.transactions.length,
     totalItgcRecordsScanned,
     scanDurationMs,
     rowsPerSecond,
+    isSimulationMode,
+    activeThresholds: thresholds,
+    policyThresholds: POLICY_AUDIT_THRESHOLDS,
+    isCustomCsvActive: isCustomCsv,
     controlHealthScore,
-    totalOpenFindings: openRules.length,
+    totalOpenFindings: policyOpenRules.length,
     highRiskOpenCount,
     mediumRiskOpenCount,
+    grossExceptionCount,
+    directFinancialExposureInr,
+    regulatoryBreachVolumeInr,
     totalExposureInr,
-    escrow,
+    escrow: dataset.escrow,
     ruleResults,
   };
 }
 
 const TXN_CSV_HEADER =
-  'txnId,senderId,beneficiaryId,sourceCurrency,sourceCountry,ledgerAmountInr,fxEngineAmountInr,partnerBankPayoutInr,appliedFxRate,midMarketFxRate,purposeCode,railType,sanctionsHit,highRiskCorridor,eddApproved,accountDormantDays';
+  'txnId,senderId,beneficiaryId,sourceCurrency,sourceCountry,direction,ledgerAmountInr,fxEngineAmountInr,partnerBankPayoutInr,appliedFxRate,midMarketFxRate,purposeCode,railType,sanctionsHit,highRiskCorridor,eddApproved,accountDormantDays';
 
 export const SAMPLE_TXN_CSV = [
   TXN_CSV_HEADER,
-  'CSV-001,SND-1,BEN-1,USD,US,850000,850000,850000,84.55,84.50,P0802,PA_CB,false,false,true,12',
-  'CSV-002,SND-2,BEN-2,GBP,GB,2750000,2750000,2750000,107.25,107.20,P0802,PA_CB,false,false,true,5',
-  'CSV-003,SND-3,BEN-3,USD,FATF-GREY,1500000,1500000,1480000,85.20,84.50,,PA_CB,false,true,false,240',
+  'CSV-001,SND-1,BEN-1,USD,US,INWARD,850000,850000,850000,84.55,84.50,P0802,PA_CB,false,false,true,12',
+  'CSV-002,SND-2,BEN-2,GBP,GB,INWARD,2750000,2750000,2750000,107.25,107.20,P0807,PA_CB,false,false,true,5',
+  'CSV-003,SND-3,BEN-3,USD,FATF-GREY,INWARD,1500000,1500000,1480000,85.20,84.50,S0802,PA_CB,false,true,false,240',
 ].join('\n');
 
-/**
- * Serialize PaymentTxn rows into the same 16-column CSV schema accepted by parseTransactionsCsv,
- * allowing users and interviewers to inspect the full active synthetic dataset in Excel.
- */
 export function serializeTransactionsToCsv(transactions: PaymentTxn[]): string {
   const lines = new Array<string>(transactions.length + 1);
   lines[0] = TXN_CSV_HEADER;
@@ -522,6 +646,7 @@ export function serializeTransactionsToCsv(transactions: PaymentTxn[]): string {
       tx.beneficiaryId,
       tx.sourceCurrency,
       tx.sourceCountry,
+      tx.direction ?? 'INWARD',
       tx.ledgerAmountInr,
       tx.fxEngineAmountInr,
       tx.partnerBankPayoutInr,
@@ -592,6 +717,8 @@ export function parseTransactionsCsv(csvText: string): PaymentTxn[] {
     };
     const bool = (col: string, fallback = false) =>
       idx(col) >= 0 ? (cells[idx(col)] ?? '').toLowerCase() === 'true' : fallback;
+    const rawDir = idx('direction') >= 0 ? (cells[idx('direction')] ?? '').toUpperCase() : 'INWARD';
+    const direction: 'INWARD' | 'OUTWARD' = rawDir === 'OUTWARD' ? 'OUTWARD' : 'INWARD';
     const ledger = num('ledgerAmountInr');
     return {
       txnId: cells[idx('txnId')] || `CSV-${i + 1}`,
@@ -600,6 +727,7 @@ export function parseTransactionsCsv(csvText: string): PaymentTxn[] {
       beneficiaryId: cells[idx('beneficiaryId')] || 'BEN-CSV',
       sourceCurrency: (cells[idx('sourceCurrency')] as PaymentTxn['sourceCurrency']) || 'USD',
       sourceCountry: idx('sourceCountry') >= 0 ? cells[idx('sourceCountry')] : 'US',
+      direction,
       ledgerAmountInr: ledger,
       fxEngineAmountInr: num('fxEngineAmountInr', ledger),
       partnerBankPayoutInr: num('partnerBankPayoutInr', ledger),
@@ -616,20 +744,40 @@ export function parseTransactionsCsv(csvText: string): PaymentTxn[] {
   });
 }
 
-export function buildBoardAuditMemoMarkdown(report: ContinuousAuditReport): string {
+export function buildBoardAuditMemoMarkdown(
+  report: ContinuousAuditReport,
+  netSummary?: NetAuditSummary,
+  dispositionHistory: DispositionAuditEvent[] = []
+): string {
   const lines: string[] = [
     '# AssureFlow — Audit Committee & RBI Continuous Assurance Memo',
     '',
-    `- **Population Tested**: ${report.totalTransactionsScanned.toLocaleString('en-IN')} Cross-Border Payments + ${report.totalItgcRecordsScanned} ITGC/Cloud Controls (100% population, zero sampling)`,
+    `- **Data Mode**: ${report.isCustomCsvActive ? 'Uploaded Custom CSV (Txn Rules) + Baseline ITGC/ECA Fixtures' : 'Full Synthetic Multi-Rail Pack + Baseline ITGC/ECA Fixtures'}`,
+    `- **Threshold Mode**: ${report.isSimulationMode ? 'WHAT-IF SIMULATION ACTIVE (Policy Health & Status Anchored to Policy)' : 'Locked Policy Thresholds'}`,
+    `- **Population Tested**: ${report.totalTransactionsScanned.toLocaleString('en-IN')} Cross-Border Payments + ${report.totalItgcRecordsScanned} ITGC/Cloud Controls`,
     `- **Engine Scan Latency**: ${report.scanDurationMs} ms (${report.rowsPerSecond.toLocaleString('en-IN')} rows/sec)`,
-    `- **Control Health Score**: ${report.controlHealthScore}% (${report.totalOpenFindings} Open Findings: ${report.highRiskOpenCount} High, ${report.mediumRiskOpenCount} Medium)`,
-    `- **Quantified Financial Exposure**: ₹${report.totalExposureInr.toLocaleString('en-IN')}`,
+    `- **Control Health Score (Policy)**: ${report.controlHealthScore}% (${report.totalOpenFindings} Open Policy Controls: ${report.highRiskOpenCount} High, ${report.mediumRiskOpenCount} Medium)`,
+    `- **Direct Financial / Safeguarding Deficit**: ₹${(netSummary?.netDirectExposureInr ?? report.directFinancialExposureInr).toLocaleString('en-IN')} Net (₹${report.directFinancialExposureInr.toLocaleString('en-IN')} Gross)`,
+    `- **Gross Regulatory / AML Volume at Breach**: ₹${(netSummary?.netRegulatoryVolumeInr ?? report.regulatoryBreachVolumeInr).toLocaleString('en-IN')} Net (₹${report.regulatoryBreachVolumeInr.toLocaleString('en-IN')} Gross)`,
+    ...(netSummary
+      ? [
+          `- **Exception Triage**: ${netSummary.grossExceptions} Gross → ${netSummary.netValidatedFindings} Net Validated (${netSummary.falsePositiveExceptions} False Positives, ${netSummary.riskAcceptedExceptions} Risk Accepted)`,
+        ]
+      : []),
     '',
     '## Control Findings Summary',
     ...report.ruleResults.map(
       (r) =>
-        `- **${r.ruleId} — ${r.name}** [${r.severity} | ${r.status}]: ${r.exceptionCount} exceptions (Exposure ₹${r.financialExposureInr.toLocaleString('en-IN')}) · *Citation*: ${r.citation} · *Owner*: ${r.owner}`
+        `- **${r.ruleId} — ${r.name}** [${r.severity} | Policy: ${r.policyStatus} | Source: ${r.dataSource}]: ${r.exceptionCount} exceptions (Exposure ₹${r.financialExposureInr.toLocaleString('en-IN')}) · *Citation*: ${r.citation}`
     ),
+    '',
+    '## Append-Only Auditor Disposition Trail',
+    ...(dispositionHistory.length === 0
+      ? ['- No exception dispositions logged in current session.']
+      : dispositionHistory.map(
+          (ev) =>
+            `- [${ev.timestamp}] **${ev.ruleId} / ${ev.recordId}**: ${ev.previousStatus} → **${ev.newStatus}** by ${ev.auditorRole} (Reviewer: ${ev.reviewerSignOff}) — "${ev.rationale}"`
+        )),
   ];
   return lines.join('\n');
 }
