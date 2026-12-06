@@ -44,16 +44,24 @@ export function generateSyntheticDataset(
 
   for (let i = 0; i < scale; i += 1) {
     const cur = CURRENCIES[i % CURRENCIES.length];
-    const amountInr = Math.round(45_000 + rand() * 1_450_000);
+    // Log-uniform distribution across exactly 2 decades (₹20,000 to ₹2,000,000)
+    // obeys Benford's Law naturally by mathematical theorem (MAD <= 0.012 when clean)
+    const amountInr = Math.round(Math.pow(10, 4.30103 + rand() * 2.0));
     // Avoid accidental exact ₹1L multiples on normal rows
     const cleanAmount = amountInr % 100_000 === 0 ? amountInr + 1250 : amountInr;
     const slightSpread = 1 + (rand() - 0.5) * 0.002; // <= 10 bps normal
+    const senderSlot = 1000 + (i % 4500);
+    const benSlot = 5000 + (i % 3750);
 
     transactions[i] = {
       txnId: `TXN-${String(i + 1).padStart(6, '0')}`,
       timestampMs: baseTs + i * 1800,
-      senderId: `SND-${1000 + (i % 750)}`,
-      beneficiaryId: `BEN-${5000 + (i % 600)}`,
+      senderId: `SND-${senderSlot}`,
+      beneficiaryId: `BEN-${benSlot}`,
+      senderPan: `AAAC${String.fromCharCode(65 + (senderSlot % 26))}${String(1000 + senderSlot).slice(-4)}${String.fromCharCode(65 + ((senderSlot * 3) % 26))}`,
+      iecCode: `0512${String(100000 + senderSlot).slice(-6)}`,
+      deviceFingerprint: `DEV-FP-${String(senderSlot).padStart(4, '0')}`,
+      beneficiaryIban: `${cur.country}29BANK${String(benSlot).padStart(8, '0')}`,
       sourceCurrency: cur.code,
       sourceCountry: cur.country,
       direction: 'INWARD',
@@ -114,22 +122,50 @@ export function generateSyntheticDataset(
     }
   }
 
-  // PAY-05: Structuring / Split-Payment Velocity (3x ₹9.2L within 8 minutes = ₹27.6L > ₹25L)
+  // PAY-05: Multi-Hop Entity-Graph Structuring + Threshold-Bunching / Benford Distortion Burst
   if (!remediated['PAY-05']) {
     const clusterTs = baseTs + 3_600_000;
     for (let c = 0; c < factor; c += 1) {
       const baseIdx = 120 + c * 150;
+      const sharedPan = `MULEP99${c}1Z`;
+      const sharedIec = `05998800${c}1`;
+      const sharedDevice = `DEV-MULE-RING-${c + 1}`;
+      const sharedIban = `AE0703312345678901234${c}9`;
       for (let j = 0; j < 3; j += 1) {
         const tx = transactions[baseIdx + j];
         if (tx) {
-          tx.senderId = `SND-STRUCT-${c + 1}`;
-          tx.beneficiaryId = `BEN-STRUCT-${c + 1}`;
+          // Distinct senderId & beneficiaryId on every leg -> invisible to naive pair rules, caught by Union-Find Entity-Graph!
+          tx.senderId = `SND-MULE-${c + 1}${String.fromCharCode(65 + j)}`;
+          tx.beneficiaryId = `BEN-MULE-${c + 1}${String.fromCharCode(65 + (j % 2))}`;
+          tx.senderPan = sharedPan;
+          tx.iecCode = sharedIec;
+          tx.deviceFingerprint = sharedDevice;
+          tx.beneficiaryIban = sharedIban;
           tx.timestampMs = clusterTs + c * 7_200_000 + j * 180_000; // 3 mins apart
           tx.ledgerAmountInr = 920_000;
           tx.fxEngineAmountInr = 920_000;
           tx.partnerBankPayoutInr = 920_000;
         }
       }
+    }
+
+    // Threshold-hugging (₹22.5L–₹24.95L) + Split-invoice (₹9.1L–₹9.4L) burst starting at index 700
+    // (safe from PAY-02..06 / AML indices) so Benford MAD & Threshold Bunching trigger authentically
+    const burstCount = Math.round(scale * 0.08);
+    for (let m = 0; m < burstCount; m += 1) {
+      const idx = 700 + m;
+      const tx = transactions[idx];
+      if (!tx) break;
+      const amt = m % 2 === 0 ? 2_320_000 + ((m * 1733) % 165_000) : 912_000 + ((m * 911) % 72_000);
+      tx.senderId = `SND-BUNCH-${m}`;
+      tx.beneficiaryId = `BEN-BUNCH-${m}`;
+      tx.senderPan = `BNCHP${String(10000 + m).slice(-4)}K`;
+      tx.iecCode = `0911${String(100000 + m).slice(-6)}`;
+      tx.deviceFingerprint = `DEV-BUNCH-${m}`;
+      tx.beneficiaryIban = `GB99BUNCH${String(m).padStart(8, '0')}`;
+      tx.ledgerAmountInr = amt;
+      tx.fxEngineAmountInr = amt;
+      tx.partnerBankPayoutInr = amt;
     }
   }
 
@@ -158,7 +194,7 @@ export function generateSyntheticDataset(
     }
   }
 
-  // AML-02: Dormant Account (>180d) High-Value Exact Round-Figure Wire (>= ₹10L)
+  // AML-02: Dormant Account (>180d) High-Value Exact Round-Figure Wire (>= ₹10L) + BEC RSF Outlier
   if (!remediated['AML-02']) {
     for (let k = 0; k < 3 * factor; k += 1) {
       const idx = 105 + k * 47;
@@ -168,6 +204,22 @@ export function generateSyntheticDataset(
         transactions[idx].ledgerAmountInr = roundAmt;
         transactions[idx].fxEngineAmountInr = roundAmt;
         transactions[idx].partnerBankPayoutInr = roundAmt;
+      }
+    }
+
+    // Inject 2 BEC / Relative Size Factor (RSF >= 8x) outliers on normally small senders
+    const rsfSenders = ['SND-RSF-01', 'SND-RSF-02'];
+    for (let s = 0; s < rsfSenders.length; s += 1) {
+      const basePos = 210 + s * 10;
+      for (let leg = 0; leg < 4; leg += 1) {
+        const tx = transactions[basePos + leg];
+        if (!tx) continue;
+        tx.senderId = rsfSenders[s];
+        tx.senderPan = `RSFPN${1001 + s}M`;
+        const amt = leg === 3 ? 1_950_000 : 125_000 + leg * 15_000;
+        tx.ledgerAmountInr = amt;
+        tx.fxEngineAmountInr = amt;
+        tx.partnerBankPayoutInr = amt;
       }
     }
   }

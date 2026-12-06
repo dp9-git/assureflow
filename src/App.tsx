@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   CheckCircle2,
   Cpu,
   Download,
@@ -17,6 +18,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { ForensicPushDrawer } from './components/ForensicPushDrawer';
+import { ForensicsWorkpaperView } from './components/ForensicsWorkpaperView';
 import { ThresholdTunerBar } from './components/ThresholdTunerBar';
 import {
   buildBoardAuditMemoMarkdown,
@@ -40,7 +42,7 @@ import {
   RuleId,
 } from './engine/types';
 
-type NavView = 'ALL' | 'PAYMENTS_AML' | 'ITGC' | 'ROADMAP';
+type NavView = 'ALL' | 'PAYMENTS_AML' | 'ITGC' | 'FORENSICS' | 'ROADMAP';
 
 const ALL_RULE_IDS: RuleId[] = [
   'PAY-01',
@@ -292,6 +294,12 @@ export function App() {
                 { id: 'ALL', label: 'Control Matrix', icon: Layers, count: 12 },
                 { id: 'PAYMENTS_AML', label: 'Payments & AML', icon: Activity, count: 8 },
                 { id: 'ITGC', label: 'ITGC & Cyber', icon: Terminal, count: 4 },
+                {
+                  id: 'FORENSICS',
+                  label: 'Forensics & Pack',
+                  icon: BarChart3,
+                  count: report.forensics.entityGraphClusters.length,
+                },
                 { id: 'ROADMAP', label: '90-Day Roadmap', icon: Map, count: 3 },
               ] as const
             ).map((item) => {
@@ -507,7 +515,17 @@ export function App() {
 
         {/* 2-Pane Adaptive Body */}
         <div className="flex-1 flex flex-col lg:flex-row min-h-0 min-w-0">
-          {nav === 'ROADMAP' ? (
+          {nav === 'FORENSICS' ? (
+            <ForensicsWorkpaperView
+              report={report}
+              netSummary={netSummary}
+              dispositionHistory={dispositionHistory}
+              onSelectRule={(ruleId) => {
+                setSelectedRuleId(ruleId);
+                setNav('ALL');
+              }}
+            />
+          ) : nav === 'ROADMAP' ? (
             <div className="flex-1 p-6 max-w-5xl space-y-6">
               <div>
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#6A6C6A]">

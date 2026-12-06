@@ -39,28 +39,36 @@ FROM payments.cross_border_txns
 WHERE rail_type = 'PA_CB'
   AND ledger_amount_inr > 2500000;`,
 
-  'PAY-04': `-- PAY-04: FEMA / EDPMS Valid RBI Purpose Code Check
-SELECT txn_id, sender_id, ledger_amount_inr, purpose_code
-FROM payments.cross_border_txns
-WHERE purpose_code IS NULL
-   OR purpose_code NOT IN ('P0802', 'P0803', 'P1004', 'P1007', 'P1014', 'P0102');`,
+  'PAY-04': `-- PAY-04: FEMA / FETERS EDPMS (P-code) & IDPMS (S-code) Direction Check
+SELECT txn_id, sender_id, direction, ledger_amount_inr, purpose_code
+FROM payments.cross_border_txns t
+LEFT JOIN compliance.rbi_feters_master m ON t.purpose_code = m.code
+WHERE m.code IS NULL
+   OR (t.direction = 'INWARD' AND m.direction <> 'INWARD')
+   OR (t.direction = 'OUTWARD' AND m.direction <> 'OUTWARD');`,
 
-  'PAY-05': `-- PAY-05: Structuring / Split-Payment Velocity (> ₹25L in 15-min window)
-WITH rolling AS (
+  'PAY-05': `-- PAY-05: Entity-Graph Structuring (> ₹25L across PAN / Device / IBAN within 15m)
+WITH entity_linked AS (
   SELECT
-    txn_id, sender_id, beneficiary_id, txn_ts, ledger_amount_inr,
+    txn_id, sender_id, beneficiary_id, sender_pan, device_fingerprint, beneficiary_iban, txn_ts, ledger_amount_inr,
+    COALESCE(sender_pan, device_fingerprint, beneficiary_iban, sender_id || '|' || beneficiary_id) AS entity_cluster_key
+  FROM payments.cross_border_txns
+  WHERE rail_type = 'PA_CB' AND ledger_amount_inr <= 2500000
+),
+rolling AS (
+  SELECT
+    *,
     COUNT(*) OVER (
-      PARTITION BY sender_id, beneficiary_id
+      PARTITION BY entity_cluster_key
       ORDER BY txn_ts
       RANGE BETWEEN INTERVAL '15 minutes' PRECEDING AND CURRENT ROW
     ) AS txns_in_15m,
     SUM(ledger_amount_inr) OVER (
-      PARTITION BY sender_id, beneficiary_id
+      PARTITION BY entity_cluster_key
       ORDER BY txn_ts
       RANGE BETWEEN INTERVAL '15 minutes' PRECEDING AND CURRENT ROW
     ) AS sum_inr_in_15m
-  FROM payments.cross_border_txns
-  WHERE rail_type = 'PA_CB' AND ledger_amount_inr <= 2500000
+  FROM entity_linked
 )
 SELECT * FROM rolling
 WHERE txns_in_15m >= 3 AND sum_inr_in_15m > 2500000;`,
@@ -111,4 +119,35 @@ SELECT service_id, data_type, primary_region, india_mirror_active, open_high_inc
 FROM cloud.data_residency_posture
 WHERE (primary_region NOT LIKE 'ap-south-%' AND india_mirror_active = FALSE)
    OR open_high_incident_hours > 6;`,
+};
+
+export const FORENSIC_SQL_CATALOG = {
+  BENFORD_FIRST_DIGIT: `-- CAAT-01: Benford's Law First-Digit Conformity (Nigrini MAD & Chi-Square)
+WITH digits AS (
+  SELECT CAST(SUBSTR(CAST(FLOOR(ABS(ledger_amount_inr)) AS VARCHAR), 1, 1) AS INT) AS d
+  FROM payments.cross_border_txns
+  WHERE ABS(ledger_amount_inr) >= 10
+),
+freq AS (
+  SELECT d, COUNT(*) AS obs_cnt, COUNT(*) * 1.0 / SUM(COUNT(*)) OVER () AS obs_p,
+         LOG10(1.0 + 1.0 / d) AS exp_p
+  FROM digits GROUP BY d
+)
+SELECT d, obs_cnt, ROUND(obs_p * 100, 2) AS obs_pct, ROUND(exp_p * 100, 2) AS exp_pct,
+       SUM(ABS(obs_p - exp_p)) OVER () / 9.0 AS nigrini_mad
+FROM freq ORDER BY d;`,
+
+  RSF_OUTLIERS: `-- CAAT-02: Relative Size Factor (Max / 2nd-Max >= 5.0 per Sender)
+WITH ranked AS (
+  SELECT sender_id, txn_id, ledger_amount_inr,
+         ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY ledger_amount_inr DESC) AS rn,
+         COUNT(*) OVER (PARTITION BY sender_id) AS txn_cnt
+  FROM payments.cross_border_txns
+)
+SELECT a.sender_id, a.txn_id AS max_txn_id, a.ledger_amount_inr AS max_inr,
+       b.ledger_amount_inr AS second_max_inr,
+       ROUND(a.ledger_amount_inr * 1.0 / NULLIF(b.ledger_amount_inr, 0), 2) AS rsf_ratio
+FROM ranked a
+JOIN ranked b ON a.sender_id = b.sender_id AND a.rn = 1 AND b.rn = 2
+WHERE a.txn_cnt >= 3 AND a.ledger_amount_inr * 1.0 / NULLIF(b.ledger_amount_inr, 0) >= 5.0;`,
 };

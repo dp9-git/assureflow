@@ -9,8 +9,13 @@ import {
 } from '../auditRules';
 import { appendExceptionDisposition, computeNetAuditSummary } from '../dispositions';
 import { RBI_PURPOSE_CODES, validateRbiPurposeCode } from '../rbiPurposeCodes';
-import { PRODUCTION_SQL_CATALOG } from '../sqlCatalog';
+import { FORENSIC_SQL_CATALOG, PRODUCTION_SQL_CATALOG } from '../sqlCatalog';
 import { generateSyntheticDataset } from '../syntheticGenerator';
+import {
+  buildImmutableWorkpaperManifest,
+  renderWorkpaperMarkdown,
+  verifyWorkpaperIntegrity,
+} from '../workpaperBundle';
 import {
   DispositionAuditEvent,
   POLICY_AUDIT_THRESHOLDS,
@@ -295,5 +300,85 @@ describe('AssureFlow 12-Rule Continuous Audit Engine', () => {
     expect(parsed[0].txnId).toBe('XLS-001');
     expect(parsed[0].ledgerAmountInr).toBe(1_500_000);
     expect(parsed[0].partnerBankPayoutInr).toBe(1_450_000);
+  });
+});
+
+describe('Forensic CAATs, Entity-Graph Structuring & Immutable SHA-256 Workpapers', () => {
+  it('catches multi-sender Entity-Graph smurfing across shared PAN/Device/IBAN in PAY-05', () => {
+    const ds = generateSyntheticDataset(1000);
+    const report = runContinuousAudit(ds);
+
+    expect(report.forensics.entityGraphClusters.length).toBeGreaterThanOrEqual(1);
+    const ring = report.forensics.entityGraphClusters[0];
+    expect(ring.isMultiHopMuleRing).toBe(true);
+    expect(ring.senderIds.length).toBe(3);
+    expect(ring.cumulativeInr).toBe(2_760_000);
+    expect(ring.sharedIdentifiers.some((s) => s.type === 'PAN' || s.type === 'DEVICE')).toBe(true);
+    expect(FORENSIC_SQL_CATALOG.BENFORD_FIRST_DIGIT).toContain('LOG10');
+  });
+
+  it('proves genuine Benford Law conformity when clean (MAD <= 0.012) vs Nonconforming when structuring/bunching active (MAD > 0.015)', () => {
+    const dirty10k = generateSyntheticDataset(10000);
+    const dirtyReport = runContinuousAudit(dirty10k);
+    expect(dirtyReport.forensics.benford.conformity).toBe('NONCONFORMING');
+    expect(dirtyReport.forensics.benford.mad).toBeGreaterThan(0.015);
+    expect(dirtyReport.forensics.thresholdBunching.isFlagged).toBe(true);
+    expect(dirtyReport.forensics.thresholdBunching.bunchingRatio).toBeGreaterThanOrEqual(2.5);
+
+    const clean10k = generateSyntheticDataset(10000, { 'PAY-05': true, 'AML-02': true });
+    const cleanReport = runContinuousAudit(clean10k);
+    expect(cleanReport.forensics.benford.mad).toBeLessThanOrEqual(0.012);
+    expect(['CLOSE', 'ACCEPTABLE']).toContain(cleanReport.forensics.benford.conformity);
+    expect(cleanReport.forensics.thresholdBunching.isFlagged).toBe(false);
+  });
+
+  it('detects RSF BEC outliers, FX Modified Z-Scores, ITGC-to-Financial causal incidents & CERT-In 6-hr SLA breach', () => {
+    const ds = generateSyntheticDataset(10000);
+    const report = runContinuousAudit(ds);
+
+    expect(report.forensics.rsfOutliers.length).toBeGreaterThanOrEqual(2);
+    expect(report.forensics.rsfOutliers[0].rsfRatio).toBeGreaterThanOrEqual(5);
+
+    expect(report.forensics.fxModifiedZ.outlierCount).toBeGreaterThanOrEqual(8);
+    expect(Math.abs(report.forensics.fxModifiedZ.topOutliers[0].modifiedZScore)).toBeGreaterThan(3.5);
+
+    expect(report.forensics.correlatedIncidents.length).toBe(2);
+    expect(
+      report.forensics.correlatedIncidents.some(
+        (i) => i.itgcRuleId === 'ITGC-01' && i.financialRuleId === 'PAY-06'
+      )
+    ).toBe(true);
+    expect(
+      report.forensics.correlatedIncidents.some(
+        (i) => i.itgcRuleId === 'ITGC-02' && i.financialRuleId === 'PAY-01'
+      )
+    ).toBe(true);
+    expect(report.forensics.certInClock.breached).toBe(true);
+    expect(report.forensics.certInClock.maxOpenHours).toBe(9.5);
+  });
+
+  it('seals workpaper manifest with SHA-256 and detects any post-export tampering', () => {
+    const ds = generateSyntheticDataset(1000);
+    const report = runContinuousAudit(ds);
+    const netSummary = computeNetAuditSummary(report, []);
+    const manifest = buildImmutableWorkpaperManifest(
+      report,
+      netSummary,
+      [],
+      'v2.1-PACB-2026',
+      '2026-12-06T00:00:00.000Z'
+    );
+
+    expect(manifest.manifestSha256).toHaveLength(64);
+    expect(manifest.datasetFingerprintSha256).toHaveLength(64);
+    expect(verifyWorkpaperIntegrity(manifest).valid).toBe(true);
+
+    // Tamper with population count -> integrity check MUST fail
+    const tampered = { ...manifest, populationCount: 999 };
+    expect(verifyWorkpaperIntegrity(tampered).valid).toBe(false);
+
+    const md = renderWorkpaperMarkdown(manifest);
+    expect(md).toContain(manifest.manifestSha256);
+    expect(md).toContain("Benford's Law First-Digit MAD");
   });
 });

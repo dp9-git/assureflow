@@ -1,3 +1,4 @@
+import { detectEntityGraphStructuring, runForensicAnalytics } from './forensicAnalytics';
 import { validateRbiPurposeCode } from './rbiPurposeCodes';
 import {
   AuditDataset,
@@ -5,6 +6,7 @@ import {
   AuditThresholds,
   ContinuousAuditReport,
   DispositionAuditEvent,
+  EntityGraphCluster,
   EvidenceSample,
   NetAuditSummary,
   PaymentTxn,
@@ -36,6 +38,7 @@ interface RawRuleEvaluation {
     AuditRuleResult,
     'policyExceptionCount' | 'policyExposureInr' | 'policyStatus'
   >[];
+  entityGraphClusters: EntityGraphCluster[];
 }
 
 function evaluateRulesPass(
@@ -44,7 +47,6 @@ function evaluateRulesPass(
   isCustomCsv: boolean
 ): RawRuleEvaluation {
   const { transactions, escrow, changes, accessLogs, residencyLogs } = dataset;
-  const structuringWindowMs = Math.max(1, thresholds.structuringWindowMins) * 60 * 1000;
   const txnDataSource: RuleDataSource = isCustomCsv ? 'UPLOADED_CSV' : 'SYNTHETIC_TXN';
 
   // --- PAY-01: ECA / Escrow Safeguarding (Direct Financial Deficit, Zero Double-Counting) ---
@@ -118,8 +120,6 @@ function evaluateRulesPass(
   let aml02Exp = 0;
   const aml02Samples: EvidenceSample[] = [];
 
-  const pairBuckets = new Map<string, PaymentTxn[]>();
-
   for (let i = 0; i < transactions.length; i += 1) {
     const tx = transactions[i];
     const direction = tx.direction ?? 'INWARD';
@@ -189,13 +189,7 @@ function evaluateRulesPass(
       }
     }
 
-    // PAY-05 Candidate bucket (PA-CB under ₹25L)
-    if (tx.railType === 'PA_CB' && tx.ledgerAmountInr <= PA_CB_CAP_INR) {
-      const key = `${tx.senderId}|${tx.beneficiaryId}`;
-      const list = pairBuckets.get(key);
-      if (list) list.push(tx);
-      else pairBuckets.set(key, [tx]);
-    }
+    // PAY-05 handled below via Union-Find Entity-Graph Structuring across PAN / IEC / Device / IBAN / Pair
 
     // PAY-06: FX Slippage > fxSlippageBps
     if (tx.midMarketFxRate > 0) {
@@ -269,44 +263,33 @@ function evaluateRulesPass(
     }
   }
 
-  // --- PAY-05: Evaluate Structuring Clusters ---
-  let pay05Count = 0;
-  let pay05Exp = 0;
-  const pay05Samples: EvidenceSample[] = [];
-  for (const [pairKey, list] of pairBuckets.entries()) {
-    if (list.length < 3) continue;
-    list.sort((a, b) => a.timestampMs - b.timestampMs);
-    let left = 0;
-    let windowSum = 0;
-    let flaggedPair = false;
-    for (let right = 0; right < list.length; right += 1) {
-      windowSum += list[right].ledgerAmountInr;
-      while (list[right].timestampMs - list[left].timestampMs > structuringWindowMs) {
-        windowSum -= list[left].ledgerAmountInr;
-        left += 1;
-      }
-      const countInWin = right - left + 1;
-      if (countInWin >= 3 && windowSum > PA_CB_CAP_INR && !flaggedPair) {
-        flaggedPair = true;
-        pay05Count += 1;
-        pay05Exp += windowSum;
-        if (pay05Samples.length < MAX_EVIDENCE_SAMPLES) {
-          pay05Samples.push({
-            recordId: list[left].txnId,
-            summary: `${pairKey}: ${countInWin} split transfers totaling ₹${windowSum.toLocaleString('en-IN')} within ${thresholds.structuringWindowMins} mins`,
-            exposureInr: windowSum,
-            rawPayload: {
-              pair: pairKey,
-              transfersInWindow: countInWin,
-              windowMins: thresholds.structuringWindowMins,
-              cumulativeInr: windowSum,
-              rbiPaCbCapInr: PA_CB_CAP_INR,
-            },
-          });
-        }
-      }
-    }
-  }
+  // --- PAY-05: Entity-Graph Structuring (Union-Find across PAN / IEC / Device / IBAN / Pair) ---
+  const entityGraphClusters = detectEntityGraphStructuring(
+    transactions,
+    thresholds.structuringWindowMins,
+    PA_CB_CAP_INR
+  );
+  const pay05Count = entityGraphClusters.length;
+  const pay05Exp = entityGraphClusters.reduce((acc, c) => acc + c.cumulativeInr, 0);
+  const pay05Samples: EvidenceSample[] = entityGraphClusters.slice(0, MAX_EVIDENCE_SAMPLES).map((c) => {
+    const idTags = c.sharedIdentifiers.map((s) => `${s.type}:${s.value}`).join(', ');
+    return {
+      recordId: c.txnIds[0] ?? c.clusterId,
+      summary: `${c.clusterId} [${c.isMultiHopMuleRing ? 'Multi-Sender Ring' : 'Pair Split'} · ${idTags}]: ${c.txnCount} transfers totaling ₹${c.cumulativeInr.toLocaleString('en-IN')} in ${c.windowMinsActual}m`,
+      exposureInr: c.cumulativeInr,
+      rawPayload: {
+        clusterId: c.clusterId,
+        isMultiHopMuleRing: c.isMultiHopMuleRing,
+        sharedIdentifiers: c.sharedIdentifiers,
+        senderIds: c.senderIds,
+        beneficiaryIds: c.beneficiaryIds,
+        txnIds: c.txnIds,
+        windowMinsThreshold: thresholds.structuringWindowMins,
+        cumulativeInr: c.cumulativeInr,
+        rbiPaCbCapInr: PA_CB_CAP_INR,
+      },
+    };
+  });
 
   // --- ITGC-01..04 ---
   const itgc01Hits = changes.filter(
@@ -396,7 +379,7 @@ function evaluateRulesPass(
     {
       ruleId: 'PAY-05',
       pillar: 'PAYMENTS_RBI',
-      name: `Structuring / Split-Payment Velocity (>₹25L / ${thresholds.structuringWindowMins}m)`,
+      name: `Entity-Graph Structuring (>₹25L / ${thresholds.structuringWindowMins}m)`,
       severity: 'HIGH',
       citation: 'PMLA 2002 / RBI PA-CB Anti-Structuring',
       owner: 'FinCrime & Velocity Controls',
@@ -405,8 +388,8 @@ function evaluateRulesPass(
       exceptionCount: pay05Count,
       financialExposureInr: pay05Exp,
       status: pay05Count === 0 ? 'VERIFIED_CLOSED' : 'OPEN',
-      rootCauseSummary: `Sender-beneficiary pairs split > ₹25L into 3+ transfers within ${thresholds.structuringWindowMins} mins.`,
-      remediationAction: 'Deploy rolling 15-min cumulative corridor velocity circuit breaker.',
+      rootCauseSummary: `Linked PAN / IEC / Device / IBAN clusters split > ₹25L into 3+ transfers within ${thresholds.structuringWindowMins} mins.`,
+      remediationAction: 'Deploy entity-graph cumulative velocity circuit breaker across PAN, Device & IBAN.',
       samples: pay05Samples,
     },
     {
@@ -539,7 +522,7 @@ function evaluateRulesPass(
     },
   ];
 
-  return { ruleResults };
+  return { ruleResults, entityGraphClusters };
 }
 
 /**
@@ -603,6 +586,8 @@ export function runContinuousAudit(
     .reduce((acc, r) => acc + r.financialExposureInr, 0);
   const totalExposureInr = directFinancialExposureInr + regulatoryBreachVolumeInr;
 
+  const forensics = runForensicAnalytics(dataset, ruleResults, simEval.entityGraphClusters);
+
   return {
     totalTransactionsScanned: dataset.transactions.length,
     totalItgcRecordsScanned,
@@ -622,17 +607,18 @@ export function runContinuousAudit(
     totalExposureInr,
     escrow: dataset.escrow,
     ruleResults,
+    forensics,
   };
 }
 
 const TXN_CSV_HEADER =
-  'txnId,senderId,beneficiaryId,sourceCurrency,sourceCountry,direction,ledgerAmountInr,fxEngineAmountInr,partnerBankPayoutInr,appliedFxRate,midMarketFxRate,purposeCode,railType,sanctionsHit,highRiskCorridor,eddApproved,accountDormantDays';
+  'txnId,senderId,beneficiaryId,senderPan,iecCode,deviceFingerprint,beneficiaryIban,sourceCurrency,sourceCountry,direction,ledgerAmountInr,fxEngineAmountInr,partnerBankPayoutInr,appliedFxRate,midMarketFxRate,purposeCode,railType,sanctionsHit,highRiskCorridor,eddApproved,accountDormantDays';
 
 export const SAMPLE_TXN_CSV = [
   TXN_CSV_HEADER,
-  'CSV-001,SND-1,BEN-1,USD,US,INWARD,850000,850000,850000,84.55,84.50,P0802,PA_CB,false,false,true,12',
-  'CSV-002,SND-2,BEN-2,GBP,GB,INWARD,2750000,2750000,2750000,107.25,107.20,P0807,PA_CB,false,false,true,5',
-  'CSV-003,SND-3,BEN-3,USD,FATF-GREY,INWARD,1500000,1500000,1480000,85.20,84.50,S0802,PA_CB,false,true,false,240',
+  'CSV-001,SND-1,BEN-1,AAACP1001A,0512001001,DEV-101,US29BANK001,USD,US,INWARD,850000,850000,850000,84.55,84.50,P0802,PA_CB,false,false,true,12',
+  'CSV-002,SND-2,BEN-2,BBBCK2002B,0512002002,DEV-202,GB29BANK002,GBP,GB,INWARD,2750000,2750000,2750000,107.25,107.20,P0807,PA_CB,false,false,true,5',
+  'CSV-003,SND-3,BEN-3,CCCDM3003C,0512003003,DEV-303,AE29BANK003,USD,FATF-GREY,INWARD,1500000,1500000,1480000,85.20,84.50,S0802,PA_CB,false,true,false,240',
 ].join('\n');
 
 export function serializeTransactionsToCsv(transactions: PaymentTxn[]): string {
@@ -644,6 +630,10 @@ export function serializeTransactionsToCsv(transactions: PaymentTxn[]): string {
       tx.txnId,
       tx.senderId,
       tx.beneficiaryId,
+      tx.senderPan ?? '',
+      tx.iecCode ?? '',
+      tx.deviceFingerprint ?? '',
+      tx.beneficiaryIban ?? '',
       tx.sourceCurrency,
       tx.sourceCountry,
       tx.direction ?? 'INWARD',
@@ -725,6 +715,12 @@ export function parseTransactionsCsv(csvText: string): PaymentTxn[] {
       timestampMs: now + i * 60_000,
       senderId: cells[idx('senderId')] || 'SND-CSV',
       beneficiaryId: cells[idx('beneficiaryId')] || 'BEN-CSV',
+      senderPan: idx('senderPan') >= 0 ? cells[idx('senderPan')] || undefined : undefined,
+      iecCode: idx('iecCode') >= 0 ? cells[idx('iecCode')] || undefined : undefined,
+      deviceFingerprint:
+        idx('deviceFingerprint') >= 0 ? cells[idx('deviceFingerprint')] || undefined : undefined,
+      beneficiaryIban:
+        idx('beneficiaryIban') >= 0 ? cells[idx('beneficiaryIban')] || undefined : undefined,
       sourceCurrency: (cells[idx('sourceCurrency')] as PaymentTxn['sourceCurrency']) || 'USD',
       sourceCountry: idx('sourceCountry') >= 0 ? cells[idx('sourceCountry')] : 'US',
       direction,

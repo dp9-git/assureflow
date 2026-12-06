@@ -27,6 +27,10 @@ export interface PaymentTxn {
   timestampMs: number;
   senderId: string;
   beneficiaryId: string;
+  senderPan?: string;
+  iecCode?: string;
+  deviceFingerprint?: string;
+  beneficiaryIban?: string;
   sourceCurrency: 'USD' | 'GBP' | 'EUR' | 'SGD';
   sourceCountry: string;
   direction?: 'INWARD' | 'OUTWARD';
@@ -176,6 +180,129 @@ export interface AuditRuleResult {
   samples: EvidenceSample[];
 }
 
+export interface EntityGraphCluster {
+  clusterId: string;
+  sharedIdentifiers: Array<{
+    type: 'PAN' | 'IEC' | 'DEVICE' | 'IBAN' | 'PAIR';
+    value: string;
+  }>;
+  senderIds: string[];
+  beneficiaryIds: string[];
+  txnIds: string[];
+  txnCount: number;
+  cumulativeInr: number;
+  windowMinsActual: number;
+  isMultiHopMuleRing: boolean;
+}
+
+export interface BenfordDigitStat {
+  digit: number;
+  observedCount: number;
+  observedPct: number;
+  expectedPct: number;
+  absDiffPct: number;
+}
+
+export interface BenfordAnalysisResult {
+  sampleSize: number;
+  digits: BenfordDigitStat[];
+  mad: number;
+  chiSquare: number;
+  criticalChiSquare95: number;
+  conformity: 'CLOSE' | 'ACCEPTABLE' | 'MARGINAL' | 'NONCONFORMING';
+  flaggedDigits: number[];
+}
+
+export interface RsfOutlierRecord {
+  senderId: string;
+  senderPan?: string;
+  txnCount: number;
+  maxTxnId: string;
+  maxAmountInr: number;
+  secondMaxAmountInr: number;
+  rsfRatio: number;
+}
+
+export interface ModifiedZScoreSummary {
+  medianBps: number;
+  madBps: number;
+  outlierCount: number;
+  topOutliers: Array<{
+    txnId: string;
+    sourceCurrency: string;
+    slippageBps: number;
+    modifiedZScore: number;
+  }>;
+}
+
+export interface ThresholdBunchingResult {
+  capInr: number;
+  nearCapBandCount: number;
+  controlBandCount: number;
+  bunchingRatio: number;
+  isFlagged: boolean;
+  nearCapVolumeInr: number;
+}
+
+export interface CorrelatedRootCauseIncident {
+  incidentId: string;
+  title: string;
+  severity: RiskSeverity;
+  itgcRuleId: RuleId;
+  deployId: string;
+  service: string;
+  financialRuleId: RuleId;
+  directImpactInr: number;
+  timelineSummary: string;
+  certInSlaBreached: boolean;
+  unreportedIncidentHours: number;
+}
+
+export interface ForensicAnalyticsReport {
+  entityGraphClusters: EntityGraphCluster[];
+  benford: BenfordAnalysisResult;
+  rsfOutliers: RsfOutlierRecord[];
+  fxModifiedZ: ModifiedZScoreSummary;
+  thresholdBunching: ThresholdBunchingResult;
+  correlatedIncidents: CorrelatedRootCauseIncident[];
+  certInClock: {
+    slaHours: number;
+    maxOpenHours: number;
+    breached: boolean;
+    affectedService: string;
+  };
+}
+
+export interface ImmutableWorkpaperManifest {
+  workpaperId: string;
+  generatedAt: string;
+  sqlCatalogVersion: string;
+  datasetFingerprintSha256: string;
+  manifestSha256: string;
+  dataMode: string;
+  thresholdMode: string;
+  populationCount: number;
+  totalItgcCount: number;
+  caatsTieOut: Array<{
+    ruleId: RuleId;
+    policyStatus: string;
+    exceptionCount: number;
+    exposureInr: number;
+    exposureCategory: ExposureCategory;
+  }>;
+  forensicsSummary: {
+    benfordMad: number;
+    benfordConformity: string;
+    entityGraphClusters: number;
+    rsfOutlierCount: number;
+    bunchingRatio: number;
+    correlatedIncidentCount: number;
+    certInBreached: boolean;
+  };
+  dispositionCount: number;
+  dispositions: DispositionAuditEvent[];
+}
+
 export interface ContinuousAuditReport {
   totalTransactionsScanned: number;
   totalItgcRecordsScanned: number;
@@ -195,6 +322,7 @@ export interface ContinuousAuditReport {
   totalExposureInr: number;
   escrow: EscrowSnapshot;
   ruleResults: AuditRuleResult[];
+  forensics: ForensicAnalyticsReport;
 }
 
 export type RemediationState = Partial<Record<RuleId, boolean>>;
